@@ -666,7 +666,10 @@ fn request_json_with_retry(url:&str,referer:&str,retry:bool)->Result<serde_json:
 
 fn clean_title(track:&str)->String {
     static SUFFIX:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
-    let suffix=SUFFIX.get_or_init(||regex::Regex::new(r"(?i)\s*[\(\[（【]\s*(?:official(?:\s+music)?\s+(?:video|audio)|lyrics?|lyric\s+video)\s*[\)\]）】]").unwrap());
+    // 括号里的发行标记（Explicit/Clean）不是歌曲版本，必须当作噪声去掉：
+    // QQ 音乐把同一首歌报成「The Life of a Showgirl (Explicit)」，
+    // 留着这段会让规范化后的歌名多出 explicit，精确匹配就整条落空。
+    let suffix=SUFFIX.get_or_init(||regex::Regex::new(r"(?i)\s*[\(\[（【]\s*(?:official(?:\s+music)?\s+(?:video|audio)|lyrics?|lyric\s+video|explicit(?:\s+version)?|clean(?:\s+version)?)\s*[\)\]）】]").unwrap());
     suffix.replace_all(track,"").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1113,6 +1116,9 @@ mod tests {
         assert_eq!(clean_title("スパークル (movie ver.)"),"スパークル (movie ver.)");
         assert_eq!(clean_title("Track (Official Music Video)"),"Track");
         assert_eq!(clean_title("Track (Live)"),"Track (Live)");
+        // 发行标记不算版本，去掉后才能和平台返回的歌名对上。
+        assert_eq!(clean_title("Track (Explicit)"),"Track");
+        assert_eq!(clean_title("Track [Clean Version]"),"Track");
     }
 
     #[test]
