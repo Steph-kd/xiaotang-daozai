@@ -87,8 +87,6 @@ impl NowPlaying {
         if ["chrome","msedge","firefox","brave","opera"].iter().any(|name|source.contains(name)) {
             let album=self.album.trim().to_lowercase();
             if ["youtube","bilibili","抖音","哔哩哔哩"].contains(&album.as_str()){return MediaKind::Video;}
-            // 视频作者也可能被放进 Artist；浏览器缺少专辑信息时不自动认作歌曲。
-            if album.is_empty(){return MediaKind::Unknown;}
         }
         if self.artist.trim().is_empty(){MediaKind::Unknown}else{MediaKind::Music}
     }
@@ -1531,9 +1529,9 @@ mod tests {
     }
 
     #[test]
-    fn browser_video_authors_are_not_enough_to_identify_a_song(){
+    fn browser_song_artist_counts_without_album(){
         let mut np=NowPlaying{title:"A video".into(),artist:"Video creator".into(),source:"Chrome".into(),playback_type:MediaKind::Music,..Default::default()};
-        assert_eq!(np.kind(),MediaKind::Unknown);
+        assert_eq!(np.kind(),MediaKind::Music,"浏览器来源不再要求专辑信息，有歌手即按歌曲处理");
         np.album="YouTube".into();assert_eq!(np.kind(),MediaKind::Video);
         np.title="阿拉斯加海湾".into();np.artist="蓝心羽".into();np.album="阿拉斯加海湾".into();
         assert_eq!(np.kind(),MediaKind::Music,"网易云网页版的完整歌曲元数据仍应识别为音乐");
