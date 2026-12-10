@@ -1,0 +1,31 @@
+name: 构建补丁版岛仔
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust stable
+        run: rustup toolchain install stable --profile minimal
+      # CPU 采集器按 packages.release.lock.json 锁定还原，SDK 自带的 ILLink.Tasks 版本必须与锁文件一致，
+      # 否则 restore --locked-mode 报 NU1004。global.json 来自上游 1dfb829（v0.6.77 发版后补的构建修复），
+      # 与上游 ci.yml 一致按 global.json 安装 SDK；只写 dotnet-version 时 dotnet 仍会挑到其它已装 SDK。
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: 构建并打包
+        shell: pwsh
+        run: |
+          $compiler = ./scripts/get-nsis.ps1 -Directory $env:RUNNER_TEMP
+          ./scripts/package.ps1 -NsisCompiler $compiler
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: daozai-patched
+          path: dist/*
+          if-no-files-found: error

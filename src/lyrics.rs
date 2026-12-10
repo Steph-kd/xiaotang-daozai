@@ -818,7 +818,8 @@ fn request_json_with_retry(url:&str,referer:&str,retry:bool)->Result<serde_json:
 
 fn clean_title(track:&str)->String {
     static SUFFIX:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
-    let suffix=SUFFIX.get_or_init(||regex::Regex::new(r"(?i)\s*[\(\[（【]\s*(?:official(?:\s+music)?\s+(?:video|audio)|lyrics?|lyric\s+video)\s*[\)\]）】]").unwrap());
+    // Explicit / Clean 是发行标记而非版本差异：平台返回带标记的歌名时，不去掉就对不上本地播放的歌名。
+    let suffix=SUFFIX.get_or_init(||regex::Regex::new(r"(?i)\s*[\(\[（【]\s*(?:official(?:\s+music)?\s+(?:video|audio)|lyrics?|lyric\s+video|explicit(?:\s+version)?|clean(?:\s+version)?)\s*[\)\]）】]").unwrap());
     suffix.replace_all(track,"").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1282,6 +1283,8 @@ mod tests {
         assert_eq!(clean_title("スパークル (movie ver.)"),"スパークル (movie ver.)");
         assert_eq!(clean_title("Track (Official Music Video)"),"Track");
         assert_eq!(clean_title("Track (Live)"),"Track (Live)");
+        assert_eq!(clean_title("Track (Explicit)"),"Track");
+        assert_eq!(clean_title("Track [Clean Version]"),"Track");
     }
 
     #[test]
