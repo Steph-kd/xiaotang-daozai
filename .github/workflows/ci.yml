@@ -16,11 +16,20 @@ jobs:
       - name: 验证 HTTP 代理请求格式
         run: cargo +stable test --locked --manifest-path vendor/ureq/Cargo.toml --lib --no-default-features --features tls,gzip --target x86_64-pc-windows-msvc unit::tests
       - name: 测试
+        shell: pwsh
         env:
           # 授权文件夹具使用普通长路径，避免 Windows 默认 TEMP 的 8.3 短名。
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo +stable test --locked --all-targets --features record,sdk-js,sdk-material --target x86_64-pc-windows-msvc -- --test-threads=1
+        run: |
+          # 临时诊断：一次跑完全部目标，并把失败用例名写成注解，便于外部读取。
+          cargo +stable test --locked --all-targets --features record,sdk-js,sdk-material --target x86_64-pc-windows-msvc -- --test-threads=1 --no-fail-fast 2>&1 | Tee-Object -FilePath test-output.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Get-Content test-output.log | Select-String -Pattern '^(failures:|    \S+$|test result: FAILED|---- \S+ stdout ----|thread .* panicked at|error(\[E\d+\])?:)' |
+              Select-Object -First 120 | ForEach-Object { Write-Host ("::error::" + $_.Line.Substring(0, [Math]::Min(900, $_.Line.Length))) }
+          }
+          exit $code
       - name: 检查安装脚本语法
         shell: pwsh
         run: |
