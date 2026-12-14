@@ -141,6 +141,19 @@ fn same_title_with_other_version_or_artist_is_a_different_song(){
 }
 
 #[test]
+fn browser_duration_jitter_within_the_cap_keeps_the_lyrics(){
+    // 浏览器（MSEdge）上报的时长会小幅抖动；同一首录音的时长差不超过 45 秒，不能当成换歌。
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for jitter in [240.0,251.0,285.0] {
+        let mut h=H::new();lyrics_on(&mut h);let (release,_)=busy(&mut h);
+        showing(&mut h,&song("MSEdge.exe","Track","甲",240.0),"[00:01]原版歌词");
+        h.media=song("MSEdge.exe","Track","甲",jitter);h.frame(vec![]);
+        assert!(h.app.ly.lyrics.is_some(),"时长抖动到 {jitter} 秒不能当成换歌");
+        finish(&mut h,release);
+    }
+}
+
+#[test]
 fn native_lyrics_polling_starts_on_switch_without_waiting_for_the_old_request(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for source in ["汽水音乐","KuGou.exe"] {
