@@ -22,14 +22,33 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: |
-          # 临时诊断：一次跑完全部目标，并把失败用例名写成注解，便于外部读取。
-          cargo +stable test --locked --all-targets --features record,sdk-js,sdk-material --target x86_64-pc-windows-msvc -- --test-threads=1 --no-fail-fast 2>&1 | Tee-Object -FilePath test-output.log
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            Get-Content test-output.log | Select-String -Pattern '^(failures:|    \S+$|test result: FAILED|---- \S+ stdout ----|thread .* panicked at|error(\[E\d+\])?:)' |
-              Select-Object -First 120 | ForEach-Object { Write-Host ("::error::" + $_.Line.Substring(0, [Math]::Min(900, $_.Line.Length))) }
+          # 临时诊断：先只编译全部目标，失败就把错误块写成注解（匿名 API 可读）。
+          function Dump($file) {
+            $lines = Get-Content -LiteralPath $file
+            $idx = @()
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^(error(\[E\d+\])?:|thread .* panicked at|---- \S+ stdout ----)') { $idx += $i }
+            }
+            $taken = 0
+            foreach ($i in $idx) {
+              if ($taken -ge 5) { break }
+              $end = [Math]::Min($i + 8, $lines.Count - 1)
+              $block = ($lines[$i..$end] -join " | ")
+              if ($block.Length -gt 2500) { $block = $block.Substring(0, 2500) }
+              Write-Host ("::error::" + $block)
+              $taken++
+            }
+            if ($taken -eq 0) {
+              $tail = ($lines[[Math]::Max(0, $lines.Count - 40)..($lines.Count - 1)] -join " | ")
+              if ($tail.Length -gt 3000) { $tail = $tail.Substring($tail.Length - 3000) }
+              Write-Host ("::error::" + $tail)
+            }
           }
-          exit $code
+          cargo +stable check --locked --all-targets --features record,sdk-js,sdk-material --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath check.log
+          if ($LASTEXITCODE -ne 0) { Dump "check.log"; exit 1 }
+          cargo +stable test --locked --all-targets --features record,sdk-js,sdk-material --target x86_64-pc-windows-msvc -- --test-threads=1 --no-fail-fast 2>&1 | Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) { Dump "test.log"; exit 1 }
+          exit 0
       - name: 检查安装脚本语法
         shell: pwsh
         run: |
