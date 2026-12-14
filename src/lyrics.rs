@@ -656,7 +656,10 @@ fn split_feature(text:&str)->(&str,&str) {
 
 /// 合唱署名可能位于歌名或歌手字段；只移动明确的署名，保留 Live、Remix 等版本信息。
 fn song_identity(title:&str,artist:&str)->(String,Vec<String>) {
+    // 剥完版本说明后只剩空串，说明歌名本身就叫这个（例如官方发行名「Style (Taylor's Version)」），
+    // 这时保留原名，否则这一首会被判成「不带版本说明的另一个录音」而永远匹配不上自己的歌词。
     let cleaned=clean_title(title);
+    let cleaned=if normalized(&cleaned).is_empty(){title.trim().to_owned()}else{cleaned};
     let (title,guests)=split_feature(&cleaned);
     let (lead,featured)=split_feature(artist);
     let artists=if artist.trim().is_empty(){Vec::new()}else{artist_set(&format!("{lead}/{featured}/{guests}"))};
@@ -1189,6 +1192,17 @@ mod tests {
             write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         });
         (base,worker)
+    }
+
+    #[test]
+    fn official_track_named_like_its_version_tokens_matches_its_own_lyrics(){
+        // 2026-12-14：「Style (Taylor's Version)」是官方录音的正式歌名，不是版本派生。
+        // song_identity 把括号里的 Taylor's Version 当版本说明剥掉后，候选全被判成「别的录音」。
+        let items=serde_json::json!([{"id":29572502,"name":"Style (Taylor's Version)","artists":[{"name":"Taylor Swift"}],"duration":231000}]);
+        assert_eq!(netease_candidates(items.as_array().unwrap(),"Style (Taylor's Version)","Taylor Swift",231.0),vec![29572502]);
+        // 剥离后歌名不再为空的照旧剥离：翻唱 / 演唱会 / 混音仍与录音室版区分开。
+        let other=serde_json::json!([{"id":1,"name":"Style (Cover Version)","artists":[{"name":"Taylor Swift"}],"duration":231000}]);
+        assert!(netease_candidates(other.as_array().unwrap(),"Style (Taylor's Version)","Taylor Swift",231.0).is_empty());
     }
 
     #[test]
