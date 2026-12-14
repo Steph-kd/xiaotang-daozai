@@ -668,12 +668,15 @@ fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration
         // 歌名和歌手集合都一字不差时，时长只用来排序、不剔除：B 站音乐区不少是剪辑或试听片段
         // （同一合集里 Style 01:51、You Need To Calm Down 02:52，原曲都是 3:51），
         // 按原曲时长设的容差会把唯一的正主排除，三家来源就全「未找到」。
-        if duration>0.0 && difference>(duration*0.03).max(10.0) && !identical_credit(&identity,&candidate){continue;}
-        matches.push((id,!exact,difference));
+        let identical=identical_credit(&identity,&candidate);
+        if duration>0.0 && difference>(duration*0.03).max(10.0) && !identical{continue;}
+        matches.push((id,!exact,difference,!identical));
     }
     }
-    matches.sort_by(|a,b|a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
-    matches.into_iter().map(|(id,_,_)|id).take(3).collect()
+    // 同一首录音先按歌名一字不差，再按时长接近；跳过时长容差但仍精确同名的排在其后，
+    // 免得「Style」和某首同名但确属不同发行的歌抢同一首歌的同步歌词。
+    matches.sort_by(|a,b|(!a.3).cmp(&!b.3).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
+    matches.into_iter().map(|(id,_,_,_)|id).take(3).collect()
 }
 
 fn fetch_netease(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,FetchError> {
