@@ -612,8 +612,12 @@ fn song_change(previous:&LyricSong,media:&NowPlaying)->SongChange {
         (Some(old),Some(new))=>return if old==new {SongChange::Same}else{SongChange::Different},
         _=>{}
     }
-    // 同名的不同版本（现场版、伴奏等）时长通常不同：两边都已知且相差超过 3 秒视为不同歌曲。
-    if previous.duration>0.0 && media.duration>0.0 && (previous.duration-media.duration).abs()>3.0 {return SongChange::Different;}
+    // 同名的不同版本（现场版、伴奏等）时长通常不同；但浏览器报的时长会小幅抖动，
+    // B 站音乐区又常有剪辑、试听片段（原曲 3:51 的合集里同一首只有 1:51），
+    // 阈值过紧会把同一首判成换歌、清掉已显示的歌词，所以放宽到 max(10s, 20%)。
+    if previous.duration>0.0 && media.duration>0.0
+        && (previous.duration-media.duration).abs()>(previous.duration.max(media.duration)*0.2).max(10.0)
+        {return SongChange::Different;}
     match lyrics::song_relation(&previous.title,&previous.artist,&media.title,&media.artist) {
         Some(true)=>SongChange::Same,
         Some(false)=>SongChange::Refined,

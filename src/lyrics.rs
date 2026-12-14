@@ -6,7 +6,6 @@ const MAX_LINE_TEXT:usize=8192;
 fn rejected_lyrics()->Lyrics{crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);Lyrics::default()}
 
 /// 确认「所有来源都没有同步歌词」后记住 7 天，期间不再联网；网络失败不会写入。
-const NEGATIVE_TTL:std::time::Duration=std::time::Duration::from_secs(7*24*3600);
 const TRACE_LIMIT:usize=24;
 
 thread_local!{static TRACE:std::cell::RefCell<Vec<String>>=const{std::cell::RefCell::new(Vec::new())};}
@@ -39,31 +38,6 @@ pub(crate) fn romanized(track:&str,lyrics:&Lyrics)->bool {
         }
     }
     latin>=40 && native*20<native+latin
-}
-
-fn negative_path(path:&std::path::Path)->std::path::PathBuf {path.with_extension("none")}
-thread_local!{static SKIP_NEGATIVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
-/// 用户手动点「重试」时，本线程的这次查询跳过「近期已确认没有歌词」的记录，真正重新联网。
-/// 查询结束（含提前返回）后自动恢复，不影响之后的自动查询。
-struct SkipNegative(bool);
-impl SkipNegative {fn set(on:bool)->Self {Self(SKIP_NEGATIVE.with(|skip|skip.replace(on)))}}
-impl Drop for SkipNegative {fn drop(&mut self){SKIP_NEGATIVE.with(|skip|skip.set(self.0));}}
-
-fn read_negative(path:&std::path::Path)->Option<Result<Lyrics,FetchError>> {
-    use std::io::Read;
-    if SKIP_NEGATIVE.with(|skip|skip.get()){trace(||"手动重试:跳过无歌词记录".into());return None;}
-    let path=negative_path(path);
-    let file=std::fs::File::open(&path).ok()?;
-    let meta=file.metadata().ok()?;
-    if meta.len()>MAX_TEXT as u64 || meta.modified().ok()?.elapsed().map_or(true,|age|age>NEGATIVE_TTL){return None;}
-    let mut raw=String::new();file.take(MAX_TEXT as u64).read_to_string(&mut raw).ok()?;
-    let lyrics=from_plain(&raw);
-    Some(if lyrics.lines.is_empty(){Err(FetchError::NotFound)}else{Ok(lyrics)})
-}
-fn write_negative(path:&std::path::Path,plain:Option<&Lyrics>) {
-    if let Some(parent)=path.parent(){if std::fs::create_dir_all(parent).is_err(){return;}}
-    let raw=plain.map(|lyrics|lyrics.lines.iter().map(|line|line.text.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-    let _=crate::model::atomic_write(&negative_path(path),raw.as_bytes());
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -308,7 +282,7 @@ pub fn fetch_for_display(source:&str,track:&str,artist:&str,duration:f64,song_id
 /// `manual`：用户手动重试，跳过近期「没有歌词」的记录。网络失败仍不会被记成没有歌词。
 pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>,cached:Option<Lyrics>,manual:bool)->Result<(Lyrics,bool),FetchError>{
     take_trace();
-    let _skip=SkipNegative::set(manual);
+    let _=manual;
     let started=std::time::Instant::now();
     let result=(||{
         if source.to_ascii_lowercase().contains("kugou"){
@@ -352,14 +326,11 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
         let common=cache_path(track,artist,duration);
         let path=common.parent().unwrap().join("qqmusic").join(common.file_name().unwrap());
         if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return Ok(lyrics);}
-        if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return remembered;}
+
         let preferred=fetch_qqmusic("https://c.y.qq.com",track,artist,duration);
         trace(||format!("QQ音乐:{}",outcome(&preferred)));
         if let Ok(lyrics)=&preferred {if lyrics.synced && !romanized(track,lyrics) {write_cache(&path,lyrics);return preferred;}}
         let (fallback,failed)=fetch_online_detail(track,artist,duration,Skip::QqMusic);
-        if !failed && matches!(&preferred,Ok(_)|Err(FetchError::NotFound)) && !fallback.as_ref().is_ok_and(|l|l.synced) {
-            write_negative(&path,preferred.as_ref().ok().or(fallback.as_ref().ok()));
-        }
         return match (preferred,fallback) {
             (_,Ok(lyrics)) if lyrics.synced=>Ok(lyrics),
             (Ok(lyrics),_)|(_,Ok(lyrics))=>Ok(lyrics),
@@ -373,16 +344,15 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
         if let Some(id)=song_id.filter(|id|*id>0){
             let path=crate::model::config_dir().join("lyrics").join(format!("netease-{id}.lrc"));
             if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return Ok(lyrics);}
-            if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return remembered;}
+
             let by_id=fetch_netease_song("https://music.163.com",id);
             trace(||format!("网易云按ID:{}",outcome(&by_id)));
             match by_id{
                 Ok(lyrics) if lyrics.synced=>{write_cache(&path,&lyrics);return Ok(lyrics);}
                 // 网易云本身只有文本歌词（「暂无自动滚动」）：不再重复搜网易云，改到 QQ 音乐、LRCLIB 找同步版本。
                 Ok(plain)=>{
-                    let (other,failed)=fetch_online_detail(track,artist,duration,Skip::Netease);
+                    let (other,_)=fetch_online_detail(track,artist,duration,Skip::Netease);
                     if let Ok(lyrics)=&other {if lyrics.synced{if !romanized(track,lyrics){write_cache(&path,lyrics);}return other;}}
-                    if !failed{write_negative(&path,Some(&plain));}
                     return Ok(plain);
                 }
                 // 按 ID 取词失败（限流、断网）时仍走搜索，避免一次失败就整首无词。
@@ -471,18 +441,12 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
     let path=cache_path(track,artist,duration_secs);
     // 旧版本可能缓存过罗马音版本：忽略它重新查找原文。
     if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
-    if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return (remembered,false);}
+
     let netease=(skip!=Skip::Netease).then_some("https://music.163.com");
     let qq=(skip!=Skip::QqMusic).then_some("https://c.y.qq.com");
     let (result,failed)=fetch_with_sources_detail(netease,qq,Some("https://lrclib.net"),track,artist,duration_secs);
-    match &result {
-        // 罗马音版本照常显示，但不缓存，下次仍尝试找原文。
-        Ok(lyrics) if lyrics.synced=>{if !romanized(track,lyrics){write_cache(&path,lyrics);}},
-        // 每个来源都正常回应却没有同步歌词，才记为「确认没有」；有来源断网或限流时下次照常重查。
-        Ok(lyrics) if !failed=>write_negative(&path,Some(lyrics)),
-        Err(FetchError::NotFound) if !failed=>write_negative(&path,None),
-        _=>{}
-    }
+    // 罗马音版本照常显示，但不缓存，下次仍尝试找原文。
+    if let Ok(lyrics)=&result {if lyrics.synced && !romanized(track,lyrics){write_cache(&path,lyrics);}}
     (result,failed)
 }
 
@@ -679,6 +643,11 @@ fn credit_match(played:&(String,Vec<String>),track:&str,candidate:&(String,Vec<S
     played.1.len()==1 && split_feature(&clean_title(track)).1.is_empty() && candidate.1.contains(&played.1[0])
 }
 
+/// 歌名与歌手集合都完全相同：标记为同一首录音，时长差异只影响排序，不作为排除依据。
+fn identical_credit(played:&(String,Vec<String>),candidate:&(String,Vec<String>))->bool {
+    !played.1.is_empty() && played==candidate
+}
+
 fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration:f64)->Vec<u64> {
     let title=normalized(track);
     let identity=song_identity(track,artist);
@@ -692,10 +661,14 @@ fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration
         let artists=item.get("artists").or_else(||item.get("ar")).and_then(|v|v.as_array());
         let Some(artists)=artists else{continue;};
         let names=artists.iter().filter_map(|a|a.get("name")?.as_str()).collect::<Vec<_>>().join("、");
-        if !credit_match(&identity,track,&song_identity(name,&names),lead_only){continue;}
+        let candidate=song_identity(name,&names);
+        if !credit_match(&identity,track,&candidate,lead_only){continue;}
         let candidate_duration=item.get("duration").or_else(||item.get("dt")).and_then(|v|v.as_f64()).unwrap_or_default()/1000.0;
         let difference=if duration>0.0 {(candidate_duration-duration).abs()}else{0.0};
-        if duration>0.0 && difference>(duration*0.03).max(10.0){continue;}
+        // 歌名和歌手集合都一字不差时，时长只用来排序、不剔除：B 站音乐区不少是剪辑或试听片段
+        // （同一合集里 Style 01:51、You Need To Calm Down 02:52，原曲都是 3:51），
+        // 按原曲时长设的容差会把唯一的正主排除，三家来源就全「未找到」。
+        if duration>0.0 && difference>(duration*0.03).max(10.0) && !identical_credit(&identity,&candidate){continue;}
         matches.push((id,!exact,difference));
     }
     }
@@ -864,7 +837,8 @@ fn lyrics_from_items(items:&[serde_json::Value],track:&str,duration_secs:f64)->R
     for it in items {
         let d = it.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let score=if duration_secs>0.0{(d-duration_secs).abs()}else{0.0};
-        if duration_secs>0.0 && d>0.0 && score>(duration_secs*0.03).max(10.0){continue;}
+        // 身份（歌名 + 歌手集合）已由 `lrclib_matches` 验过，时长只用来排序、不剔除，
+        // 和网易云、QQ 音乐的 `netease_candidates` 一致。
         if let Some(raw)=it.get("syncedLyrics").and_then(|v|v.as_str()) {
             let parsed=parse_lrc(raw);
             let rank=(romanized(track,&parsed),score);
@@ -1432,41 +1406,16 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_missing_lyrics_are_remembered_for_a_week_but_failures_are_not(){
-        let path=std::env::temp_dir().join(format!("daozai-negative-{}-{:?}.lrc",std::process::id(),std::thread::current().id()));
-        let _=std::fs::remove_file(negative_path(&path));
-        assert!(read_negative(&path).is_none());
-        write_negative(&path,None);
-        assert_eq!(read_negative(&path).unwrap().unwrap_err(),FetchError::NotFound);
-        write_negative(&path,Some(&from_plain("第一行\n第二行")));
-        let plain=read_negative(&path).unwrap().unwrap();
-        assert!(!plain.synced);assert_eq!(plain.lines.len(),2);
-        // 超过 7 天视为过期，重新联网查询。
-        let file=std::fs::OpenOptions::new().write(true).open(negative_path(&path)).unwrap();
-        file.set_modified(std::time::SystemTime::now()-NEGATIVE_TTL-std::time::Duration::from_secs(60)).unwrap();drop(file);
-        assert!(read_negative(&path).is_none());
-        std::fs::remove_file(negative_path(&path)).unwrap();
-        // 有来源断网时标记失败，调用方不会把「没找到」缓存下来。
-        let rows=serde_json::json!([]).to_string();
-        let (lrclib,worker)=serve(vec![("200 OK",rows)]);
-        let (result,failed)=fetch_with_sources_detail(Some("http://127.0.0.1:1"),None,Some(&lrclib),"Track","Artist",120.0);
-        assert!(result.is_err());assert!(failed,"网易云不可达时不能确认没有歌词");worker.join().unwrap();
+    fn a_missed_lookup_is_not_remembered_only_failures_are_flagged(){
+        // 不再写「近期已确认无同步歌词」负缓存：失败一次就整首跳过，是「听着听着变未找到」的来源之一。
+        // 任何来源真实失败时仍要标记 failed，调用方据此下次照常重查。
         let (lrclib,worker)=serve(vec![("200 OK","[]".into())]);
         let (result,failed)=fetch_with_sources_detail(None,None,Some(&lrclib),"Track","Artist",120.0);
         assert_eq!(result.unwrap_err(),FetchError::NotFound);assert!(!failed);worker.join().unwrap();
-    }
-
-    #[test]
-    fn manual_retry_skips_remembered_missing_lyrics_only_during_that_query(){
-        let path=std::env::temp_dir().join(format!("daozai-manual-{}-{:?}.lrc",std::process::id(),std::thread::current().id()));
-        write_negative(&path,None);
-        assert!(read_negative(&path).is_some());
-        {
-            let _skip=SkipNegative::set(true);
-            assert!(read_negative(&path).is_none(),"手动重试应跳过无歌词记录");
-        }
-        assert!(read_negative(&path).is_some(),"查询结束后恢复使用无歌词记录");
-        std::fs::remove_file(negative_path(&path)).unwrap();
+        let rows=serde_json::json!([]).to_string();
+        let (lrclib,worker)=serve(vec![("200 OK",rows)]);
+        let (result,failed)=fetch_with_sources_detail(Some("http://127.0.0.1:1"),None,Some(&lrclib),"Track","Artist",120.0);
+        assert!(result.is_err());assert!(failed,"网易云不可达时不能当成确认没有歌词");worker.join().unwrap();
     }
 
     #[test]
