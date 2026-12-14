@@ -1172,6 +1172,24 @@ mod tests {
     }
 
     #[test]
+    fn real_playlist_titles_match_despite_channel_prefixes_and_clipped_videos(){
+        // 2026-12-14 本机 lyrics.log 里「从未取到歌词」的真实标题，旧实现（逐条特判）对这几类整首放弃：
+        // 频道名/中文副标题混在歌名和歌手字段里、合集里的剪辑视频时长比原曲短很多。
+        for (title,artist,duration,expected) in [
+            ("「苦痛诗社」So Long, London 再会 伦敦 - Taylor Swift 泰勒·斯威夫特","Taylor Swift",262.0,15u64),
+            ("You Need To Calm Down 百万级装备试听【Hi-Res】","Taylor Swift",172.0,11),
+            ("Style (Taylor's Version)","Taylor Swift",110.0,12),
+        ] {
+            let items=serde_json::json!([
+                {"id":11,"name":"You Need To Calm Down","artists":[{"name":"Taylor Swift"}],"duration":174000},
+                {"id":12,"name":"Style","artists":[{"name":"Taylor Swift"}],"duration":231000},
+                {"id":15,"name":"So Long, London","artists":[{"name":"Taylor Swift"}],"duration":262000}
+            ]);
+            assert_eq!(netease_candidates(items.as_array().unwrap(),title,artist,duration),vec![expected],"{title}");
+        }
+    }
+
+    #[test]
     fn fallback_checks_identity_even_when_wrong_recording_has_exact_duration(){
         let candidates=serde_json::json!([
             {"id":1,"name":"合唱","artists":[{"name":"甲"},{"name":"丙"}],"duration":120000},
