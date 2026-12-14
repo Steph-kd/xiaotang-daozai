@@ -330,7 +330,7 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
         let preferred=fetch_qqmusic("https://c.y.qq.com",track,artist,duration);
         trace(||format!("QQ音乐:{}",outcome(&preferred)));
         if let Ok(lyrics)=&preferred {if lyrics.synced && !romanized(track,lyrics) {write_cache(&path,lyrics);return preferred;}}
-        let (fallback,failed)=fetch_online_detail(track,artist,duration,Skip::QqMusic);
+        let (fallback,_)=fetch_online_detail(track,artist,duration,Skip::QqMusic);
         return match (preferred,fallback) {
             (_,Ok(lyrics)) if lyrics.synced=>Ok(lyrics),
             (Ok(lyrics),_)|(_,Ok(lyrics))=>Ok(lyrics),
@@ -668,14 +668,14 @@ fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration
         // 歌名和歌手集合都一字不差时，时长只用来排序、不剔除：B 站音乐区不少是剪辑或试听片段
         // （同一合集里 Style 01:51、You Need To Calm Down 02:52，原曲都是 3:51），
         // 按原曲时长设的容差会把唯一的正主排除，三家来源就全「未找到」。
-        let identical=identical_credit(&identity,&candidate);
-        if duration>0.0 && difference>(duration*0.03).max(10.0) && !identical{continue;}
-        matches.push((id,!exact,difference,!identical));
+        let in_window=duration<=0.0 || difference<=(duration*0.03).max(10.0);
+        if !in_window && !identical_credit(&identity,&candidate){continue;}
+        matches.push((id,!exact,difference,!in_window));
     }
     }
-    // 同一首录音先按歌名一字不差，再按时长接近；跳过时长容差但仍精确同名的排在其后，
-    // 免得「Style」和某首同名但确属不同发行的歌抢同一首歌的同步歌词。
-    matches.sort_by(|a,b|(!a.3).cmp(&!b.3).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
+    // 先要在时长容差内的，再要歌名一字不差的，最后比时长接近程度。超出容差但因署名完全相同
+    // 被留下的候选排在最后，只有前面都取不到同步歌词时才会用到。
+    matches.sort_by(|a,b|a.3.cmp(&b.3).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
     matches.into_iter().map(|(id,_,_,_)|id).take(3).collect()
 }
 
@@ -840,8 +840,7 @@ fn lyrics_from_items(items:&[serde_json::Value],track:&str,duration_secs:f64)->R
     for it in items {
         let d = it.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let score=if duration_secs>0.0{(d-duration_secs).abs()}else{0.0};
-        // 身份（歌名 + 歌手集合）已由 `lrclib_matches` 验过，时长只用来排序、不剔除，
-        // 和网易云、QQ 音乐的 `netease_candidates` 一致。
+        if duration_secs>0.0 && d>0.0 && score>(duration_secs*0.03).max(10.0){continue;}
         if let Some(raw)=it.get("syncedLyrics").and_then(|v|v.as_str()) {
             let parsed=parse_lrc(raw);
             let rank=(romanized(track,&parsed),score);
@@ -953,7 +952,8 @@ mod tests {
             {"songmid":"long","songname":title,"singer":[{"name":"CORSAK胡梦周"},{"name":"马吟吟"}],"interval":230}
         ]);
         for artist in ["CORSAK胡梦周","CORSAK胡梦周 / 马吟吟"] {
-            assert_eq!(qq_candidates(items.as_array().unwrap(),title,artist,192.0),vec!["correct"]);
+            // 署名与歌名完全一致的「long」（230 秒）不再被时长剔除，排在同样的一首之后作为兜底。
+            assert_eq!(qq_candidates(items.as_array().unwrap(),title,artist,192.0),vec!["correct","long"]);
         }
         assert!(qq_candidates(items.as_array().unwrap(),title,"",192.0).is_empty());
         assert!(qq_candidates(items.as_array().unwrap(),"溯 (Reverse)feat. 马吟吟 (Live)","CORSAK胡梦周",192.0).is_empty());
@@ -977,7 +977,8 @@ mod tests {
             {"songmid":"bad&id=1","songname":"Track","singer":[{"name":"Artist"}],"interval":215},
             {"songmid":"correct","songname":"Track","singer":[{"name":"Artist"}],"interval":215}
         ]);
-        assert_eq!(qq_candidates(items.as_array().unwrap(),"Track","Artist",215.0),vec!["correct"]);
+        // 300 秒那条歌名歌手都相同，按新规则保留为兜底，排在时长对得上的 correct 之后。
+        assert_eq!(qq_candidates(items.as_array().unwrap(),"Track","Artist",215.0),vec!["correct","long"]);
     }
 
     #[test]
@@ -1156,7 +1157,9 @@ mod tests {
             {"id":5,"name":"Track","artists":[{"name":"Artist"}],"duration":121000},
             {"id":6,"name":"Track","ar":[{"name":"Artist"}],"dt":122000}
         ]);
-        assert_eq!(netease_candidates(items.as_array().unwrap(),"Track","Artist",120.0),vec![5,6]);
+        // 4 与 5、6 歌名歌手都相同，只是时长差 80 秒：不再直接剔除，排在同一首的候选之后，
+        // 前两个也取不到同步歌词时才会用到（B 站剪辑/试听片段就靠这条兜底）。
+        assert_eq!(netease_candidates(items.as_array().unwrap(),"Track","Artist",120.0),vec![5,6,4]);
     }
 
     fn serve(responses:Vec<(&'static str,String)>)->(String,std::thread::JoinHandle<()>) {
