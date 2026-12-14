@@ -45,6 +45,7 @@ pub mod skin_paint;
 pub mod icons;
 pub mod input;
 pub mod lyrics;
+mod song_match;
 #[cfg(feature="sdk-js")]
 mod lyrics_style;
 pub mod mail;

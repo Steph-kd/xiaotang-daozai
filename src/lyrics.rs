@@ -1,11 +1,14 @@
 //! 歌词：按播放器与歌曲信息匹配 QQ 音乐、网易云及 LRCLIB，同步歌词成功后缓存。
 
+use crate::song_match;
+
+/// 打分低于这个值就当作不是同一首（满分 9：歌名 4 + 歌手 3 + 时长 2）。
+const MIN_SCORE:f64=6.0;
 const MAX_TEXT:usize=1024*1024;
 const MAX_LINES:usize=5000;
 const MAX_LINE_TEXT:usize=8192;
 fn rejected_lyrics()->Lyrics{crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);Lyrics::default()}
 
-/// 确认「所有来源都没有同步歌词」后记住 7 天，期间不再联网；网络失败不会写入。
 const TRACE_LIMIT:usize=24;
 
 thread_local!{static TRACE:std::cell::RefCell<Vec<String>>=const{std::cell::RefCell::new(Vec::new())};}
@@ -618,7 +621,8 @@ fn split_feature(text:&str)->(&str,&str) {
     }
 }
 
-/// 合唱署名可能位于歌名或歌手字段；只移动明确的署名，保留 Live、Remix 等版本信息。
+/// 播放器两次上报的歌名/歌手是否同一个署名：严格比较用（`same_song`），
+/// 而「哪条候选有这首歌的歌词」由 `song_match` 打分决定，两者规则不同。
 fn song_identity(title:&str,artist:&str)->(String,Vec<String>) {
     // 剥完版本说明后只剩空串，说明歌名本身就叫这个（例如官方发行名「Style (Taylor's Version)」），
     // 这时保留原名，否则这一首会被判成「不带版本说明的另一个录音」而永远匹配不上自己的歌词。
@@ -631,52 +635,31 @@ fn song_identity(title:&str,artist:&str)->(String,Vec<String>) {
 }
 
 fn search_terms(track:&str,artist:&str)->(String,String) {
-    (split_feature(&clean_title(track)).0.to_owned(),split_feature(artist).0.to_owned())
+    let title=song_match::plain_title(track);
+    let title=if title.trim().is_empty(){split_feature(&clean_title(track)).0.to_owned()}else{title};
+    (split_feature(&title).0.to_owned(),split_feature(artist).0.to_owned())
 }
 
-/// 候选的歌名和歌手是否对得上。`lead_only` 为假时要求歌手集合完全相同；
-/// 为真时是严格匹配落空后的第二轮：播放器（如网易云的系统媒体会话）常只上报主艺人，
-/// 播放侧只有一位歌手、歌名不含 feat 时，允许候选为包含这位主艺人的合唱署名（#202）。
-fn credit_match(played:&(String,Vec<String>),track:&str,candidate:&(String,Vec<String>),lead_only:bool)->bool {
-    if played.1.is_empty() || played.0!=candidate.0 {return false;}
-    if !lead_only {return played.1==candidate.1;}
-    played.1.len()==1 && split_feature(&clean_title(track)).1.is_empty() && candidate.1.contains(&played.1[0])
-}
-
-/// 歌名与歌手集合都完全相同：标记为同一首录音，时长差异只影响排序，不作为排除依据。
-fn identical_credit(played:&(String,Vec<String>),candidate:&(String,Vec<String>))->bool {
-    !played.1.is_empty() && played==candidate
-}
-
+/// 从搜索结果里挑出「同一首」的候选，按可信度排序。
+/// 判断全部交给 `song_match`（歌名主干、歌手集合、版本标注、时长），这里只做排序和「署名完全一致优先」的两档。
 fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration:f64)->Vec<u64> {
-    let title=normalized(track);
-    let identity=song_identity(track,artist);
-    let mut matches=Vec::new();
-    for lead_only in [false,true] {
-    if !matches.is_empty() {break;}
+    let played=song_match::parse(track,artist);
+    let mut scored=Vec::new();
     for item in items {
         let Some(id)=item.get("id").and_then(|v|v.as_u64()) else{continue;};
         let name=item.get("name").and_then(|v|v.as_str()).unwrap_or_default();
-        let exact=normalized(name)==title;
-        let artists=item.get("artists").or_else(||item.get("ar")).and_then(|v|v.as_array());
-        let Some(artists)=artists else{continue;};
+        let Some(artists)=item.get("artists").or_else(||item.get("ar")).and_then(|v|v.as_array()) else{continue;};
         let names=artists.iter().filter_map(|a|a.get("name")?.as_str()).collect::<Vec<_>>().join("、");
-        let candidate=song_identity(name,&names);
-        if !credit_match(&identity,track,&candidate,lead_only){continue;}
-        let candidate_duration=item.get("duration").or_else(||item.get("dt")).and_then(|v|v.as_f64()).unwrap_or_default()/1000.0;
-        let difference=if duration>0.0 {(candidate_duration-duration).abs()}else{0.0};
-        // 歌名和歌手集合都一字不差时，时长只用来排序、不剔除：B 站音乐区不少是剪辑或试听片段
-        // （同一合集里 Style 01:51、You Need To Calm Down 02:52，原曲都是 3:51），
-        // 按原曲时长设的容差会把唯一的正主排除，三家来源就全「未找到」。
-        let in_window=duration<=0.0 || difference<=(duration*0.03).max(10.0);
-        if !in_window && !identical_credit(&identity,&candidate){continue;}
-        matches.push((id,!exact,difference,!in_window));
+        let candidate=song_match::parse(name,&names);
+        let seconds=item.get("duration").or_else(||item.get("dt")).and_then(|v|v.as_f64()).unwrap_or_default()/1000.0;
+        let Some(result)=song_match::compare(&played,&candidate,duration,seconds) else{continue;};
+        if result.score<MIN_SCORE {continue;}
+        scored.push((id,result.score,(seconds-duration).abs(),result.exact_credit,result.same_release));
     }
-    }
-    // 先要在时长容差内的，再要歌名一字不差的，最后比时长接近程度。超出容差但因署名完全相同
-    // 被留下的候选排在最后，只有前面都取不到同步歌词时才会用到。
-    matches.sort_by(|a,b|a.3.cmp(&b.3).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
-    matches.into_iter().map(|(id,_,_,_)|id).take(3).collect()
+    // 有署名完全一致的候选时只用它们：主艺人放宽那一档只在前一档全空时兜底（#202）。
+    if scored.iter().any(|c|c.3) {scored.retain(|c|c.3);}
+    scored.sort_by(|a,b|b.1.total_cmp(&a.1).then(b.4.cmp(&a.4)).then(a.2.total_cmp(&b.2)));
+    scored.into_iter().map(|(id,_,_,_,_)|id).take(3).collect()
 }
 
 fn fetch_netease(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,FetchError> {
@@ -806,21 +789,24 @@ fn fetch_from(base:&str,track:&str,artist:&str,duration_secs:f64)->Result<Lyrics
     if track.trim().is_empty() {
         return Err(FetchError::NotFound);
     }
-    let identity=song_identity(track,artist);
     let (query_title,query_artist)=search_terms(track,artist);
     let items=search(base,&query_title,&query_artist)?;
-    lyrics_from_items(&lrclib_matches(items,track,&identity),track,duration_secs)
+    lyrics_from_items(&lrclib_matches(items,track,artist),track,duration_secs)
 }
 
 /// LRCLIB 候选：先要求歌手完全相同，没有时再允许「播放器只报主艺人」的合唱署名。
-fn lrclib_matches(items:Vec<serde_json::Value>,track:&str,identity:&(String,Vec<String>))->Vec<serde_json::Value> {
-    let pick=|lead_only|items.iter().filter(|item|{
+fn lrclib_matches(items:Vec<serde_json::Value>,track:&str,artist:&str)->Vec<serde_json::Value> {
+    // 时长在这里传 0（未知）：LRCLIB 的同名条目很多，真正的时长取舍交给 `lyrics_from_items`。
+    let played=song_match::parse(track,artist);
+    let mut scored=items.into_iter().filter_map(|item|{
         let name=item.get("trackName").and_then(|v|v.as_str()).unwrap_or_default();
         let singer=item.get("artistName").and_then(|v|v.as_str()).unwrap_or_default();
-        credit_match(identity,track,&song_identity(name,singer),lead_only)
-    }).cloned().collect::<Vec<_>>();
-    let strict=pick(false);
-    if strict.is_empty(){pick(true)}else{strict}
+        let seconds=item.get("duration").and_then(|v|v.as_f64()).unwrap_or_default();
+        let result=song_match::compare(&played,&song_match::parse(name,singer),0.0,seconds)?;
+        (result.score>=MIN_SCORE).then_some((result.score,item))
+    }).collect::<Vec<_>>();
+    scored.sort_by(|a,b|b.0.total_cmp(&a.0));
+    scored.into_iter().map(|(_,item)|item).collect()
 }
 
 fn search(base:&str,track:&str,artist:&str)->Result<Vec<serde_json::Value>,FetchError> {
@@ -1177,7 +1163,7 @@ mod tests {
     #[test]
     fn official_track_named_like_its_version_tokens_matches_its_own_lyrics(){
         // 2026-12-14：「Style (Taylor's Version)」是官方录音的正式歌名，不是版本派生。
-        // song_identity 把括号里的 Taylor's Version 当版本说明剥掉后，候选全被判成「别的录音」。
+        // 现在括号内容统一拆成标注（Taylor's Version = 同一份录音的重录），歌名主干两边都是 Style。
         let items=serde_json::json!([{"id":29572502,"name":"Style (Taylor's Version)","artists":[{"name":"Taylor Swift"}],"duration":231000}]);
         assert_eq!(netease_candidates(items.as_array().unwrap(),"Style (Taylor's Version)","Taylor Swift",231.0),vec![29572502]);
         // 剥离后歌名不再为空的照旧剥离：翻唱 / 演唱会 / 混音仍与录音室版区分开。
@@ -1386,7 +1372,7 @@ mod tests {
         assert!(netease_candidates(strict.as_array().unwrap(),"Track (feat. Guest)","Artist",120.0).is_empty());
         // LRCLIB 同样处理。
         let lrclib=vec![serde_json::json!({"trackName":"Loop","artistName":"雄之助, WaMi"}),serde_json::json!({"trackName":"Loop","artistName":"RHYM"})];
-        let found=lrclib_matches(lrclib,"Loop",&song_identity("Loop","雄之助"));
+        let found=lrclib_matches(lrclib,"Loop","雄之助");
         assert_eq!(found.len(),1);assert_eq!(found[0]["artistName"],"雄之助, WaMi");
     }
 
